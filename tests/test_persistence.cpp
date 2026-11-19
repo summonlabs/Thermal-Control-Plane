@@ -7,6 +7,8 @@
 #include "process_util.hpp"
 #include "thermal_control_plane/wire.hpp"
 
+#include <thread>
+#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -513,4 +515,44 @@ TCPLANE_CASE(persistence, snapshot_semantics_are_validated_on_decode) {
     const auto counter_payload = encode_snapshot(zero_counter);
     TCPLANE_OK(counter_payload);
     TCPLANE_ERROR_CODE(decode_snapshot(counter_payload.value()), ErrorCode::STORE_RESERVED_FIELD);
+}
+
+TCPLANE_CASE(persistence, a_commit_waits_for_a_reader_of_the_slot_it_replaces) {
+    const std::string store_path = tcptest::unique_path("slot-reader") + ".state";
+    auto backend = std::make_unique<FileStorageBackend>(store_path);
+    DurableStore store(std::move(backend));
+    TCPLANE_STATUS_OK(store.open());
+    const auto empty = store.load();
+    TCPLANE_OK(empty);
+    TCPLANE_OK(store.commit(populated_snapshot(0, StateRevision{1})));
+    TCPLANE_OK(store.commit(populated_snapshot(0, StateRevision{2})));
+    TCPLANE_CHECK_EQ(store.active_slot(), std::size_t{1});
+
+    bool reader_opened = false;
+    bool committed = false;
+    {
+        // Slot one holds the newest generation, so the next commit replaces slot
+        // zero. Another tool reading the store (an inspection, a backup, a scan)
+        // holds that file open meanwhile, and closes it shortly after.
+        std::ifstream reader(slot_path(store_path, 0), std::ios::binary);
+        reader_opened = reader.is_open();
+        std::thread writer([&store, &committed] {
+            committed = store.commit(populated_snapshot(0, StateRevision{3})).has_value();
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        reader.close();
+        writer.join();
+    }
+    TCPLANE_CHECK(reader_opened);
+    // The replacement waits for the reader instead of failing the commit.
+    TCPLANE_CHECK(committed);
+    TCPLANE_CHECK_EQ(store.active_slot(), std::size_t{0});
+    const auto reloaded = store.load();
+    TCPLANE_OK(reloaded);
+    TCPLANE_CHECK_EQ(reloaded.value().snapshot.revision.value, std::uint64_t{3});
+    store.close();
+    tcptest::remove_tree(store_path);
+    tcptest::remove_tree(slot_path(store_path, 0));
+    tcptest::remove_tree(slot_path(store_path, 1));
+    tcptest::remove_tree(store_path + ".lock");
 }

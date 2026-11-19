@@ -1012,11 +1012,27 @@ Status FileStorageBackend::write_slot(std::size_t slot, std::span<const std::byt
     }
 
 #if defined(_WIN32)
-    if (::MoveFileExW(staged.wstring().c_str(), path.wstring().c_str(),
-                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+    // While a reader has the slot open (an inspection, a backup, an antivirus or
+    // indexing scan) the replace fails until the reader closes it, so it is
+    // retried for a bounded time (about 2 s). A directory or a read-only file in
+    // the way is not transient and fails at once.
+    for (int attempt = 0;; ++attempt) {
+        if (::MoveFileExW(staged.wstring().c_str(), path.wstring().c_str(),
+                          MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0) {
+            break;
+        }
         const DWORD last = ::GetLastError();
-        return Status::failure(ErrorCode::STORE_IO,
-                               "cannot publish the store slot (windows error " + std::to_string(last) + ")");
+        const DWORD attributes = ::GetFileAttributesW(path.wstring().c_str());
+        const bool blocked = attributes != INVALID_FILE_ATTRIBUTES &&
+                             (attributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) != 0;
+        const bool transient = (last == ERROR_ACCESS_DENIED || last == ERROR_SHARING_VIOLATION ||
+                                last == ERROR_LOCK_VIOLATION) &&
+                               !blocked;
+        if (!transient || attempt >= 100) {
+            return Status::failure(ErrorCode::STORE_IO,
+                                   "cannot publish the store slot (windows error " + std::to_string(last) + ")");
+        }
+        ::Sleep(20);
     }
 #else
     if (std::rename(staged.string().c_str(), path.string().c_str()) != 0) {

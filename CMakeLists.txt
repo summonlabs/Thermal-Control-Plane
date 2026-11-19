@@ -119,7 +119,9 @@ endif()
 if(TCPLANE_ENABLE_ASAN)
     message(STATUS "Thermal Control Plane: AddressSanitizer enabled")
     target_compile_options(ThermalControlPlane PUBLIC /fsanitize=address /Zi)
-    target_link_options(ThermalControlPlane PUBLIC /INCREMENTAL:NO)
+    # /DEBUG keeps the debug information of the sanitizer objects (LNK4302
+    # without it).
+    target_link_options(ThermalControlPlane PUBLIC /INCREMENTAL:NO /DEBUG)
     get_filename_component(_tcplane_cl_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     if(EXISTS "${_tcplane_cl_dir}/clang_rt.asan_dynamic-x86_64.dll")
         set(TCPLANE_ASAN_RUNTIME_DIR "${_tcplane_cl_dir}" CACHE INTERNAL "")
