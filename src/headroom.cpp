@@ -103,6 +103,12 @@ ScopeHeadroom evaluate_headroom(const ThermalLimitSet* limits, const ScopeEviden
             out.by_kind[i] = unknown_headroom(HeadroomReason::LimitUndefined, static_cast<LimitKind>(i + 1));
         }
         out.governing = unknown_headroom(HeadroomReason::LimitUndefined, LimitKind::Advisory);
+        return out;
+    }
+    // The hottest place may be the one whose sensor is missing. What the usable sensors measured
+    // stays in by_kind, where a violation still counts; the scope has no number.
+    if (view.fresh_measured + view.derived < view.sensors) {
+        out.governing = unknown_headroom(to_headroom_reason(view.primary_reason), LimitKind::Advisory);
     }
     return out;
 }

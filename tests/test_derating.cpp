@@ -9,7 +9,6 @@ namespace {
 using namespace thermal_control_plane;
 
 const ScopeRef kScope = make_scope(1, 10, 100);
-const SensorRef kSensor{1};
 
 DeratingLadder default_ladder() {
     DeratingLadder ladder;

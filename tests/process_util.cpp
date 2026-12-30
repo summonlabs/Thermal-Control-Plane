@@ -47,7 +47,6 @@ struct ChildProcess::Impl {
     void* thread = nullptr;
 #else
     int status = 0;
-    bool waited = false;
 #endif
     std::string output_path;
     bool waited = false;
@@ -120,7 +119,6 @@ ChildProcess ChildProcess::start(const std::string& executable,
     const std::string redirected =
         command + " > " + quote_argument(child.impl_->output_path) + " 2>&1";
     child.impl_->status = std::system(redirected.c_str());
-    child.impl_->process = nullptr;
 #endif
     return child;
 }

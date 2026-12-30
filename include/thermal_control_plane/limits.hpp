@@ -112,6 +112,8 @@ public:
     [[nodiscard]] Status put(const ThermalLimitSet& limits);
 
     /// Remove the limits for a scope at a strictly newer limit generation.
+    ///
+    /// Limits published later have to be newer than the removal.
     [[nodiscard]] Status remove(ScopeRef scope, LimitGeneration generation);
 
     [[nodiscard]] const ThermalLimitSet* find(ScopeRef scope) const;
@@ -122,6 +124,8 @@ public:
 private:
     std::size_t max_entries_ = 256;
     std::map<ScopeRef, ThermalLimitSet> limits_;
+    /// Generation at which the limits of a scope were withdrawn, bounded like the registry.
+    std::map<ScopeRef, LimitGeneration> withdrawn_;
 };
 
 }  // namespace thermal_control_plane

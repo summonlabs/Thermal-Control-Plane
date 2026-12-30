@@ -288,6 +288,7 @@ invokes no user code.
 
 ## Resource bounds
 
+A durable runtime refuses bounds whose full tails would not fit into one generation (1 MiB).
 Every caller-controlled resource is bounded and enforced with `RESOURCE_EXHAUSTED`:
 scopes, sensors, observations per batch, limit sets, interlocks, audit records,
 directives, replay entries, outbound notices and verification records. History is
@@ -327,8 +328,9 @@ cmake --build build/release
 ```
 
 Requirements: CMake 3.21 or newer and a C++20 compiler. The validated toolchain
-is MSVC 19.44 with `/W4 /permissive- /WX`. Both Release and Debug are expected to
-build with zero warnings.
+is MSVC 19.44 with `/W4 /permissive- /WX`; GCC 14.2 and Clang 19.1 of MinGW-w64 build
+and pass the same tests. Both Release and Debug are expected to build with zero
+warnings.
 
 Options: `TCPLANE_BUILD_TESTS`, `TCPLANE_BUILD_EXAMPLES`, `TCPLANE_BUILD_BENCHMARKS`,
 `TCPLANE_BUILD_TOOLS`, `TCPLANE_ENABLE_ASAN` and `TCPLANE_WARNINGS_AS_ERRORS`.
@@ -342,6 +344,8 @@ ctest --test-dir build/release --output-on-failure
 Each suite is also a standalone executable that accepts `--list`, `--case <id>`
 and `--filter <prefix>`. No test is given a timeout anywhere in the build or the
 test definitions; a hanging case is a defect to diagnose rather than terminate.
+
+`tests/contract` holds one program for each subject of this document.
 
 ## Installing and consuming
 
@@ -401,8 +405,8 @@ arithmetic and completely deterministic, and it is not hardware evidence.
 **UNSUPPORTED.** No real data centre, chiller plant, CDU, CRAH/CRAC, pump, valve,
 facility BMS, DCIM, PLC or vendor thermal SDK was available, so no claim is made
 about physical plant behaviour. The cross-process lock and crash recovery are
-validated on Windows only: the POSIX branch of the file backend is written but was
-not built or exercised here, and no sanitizer other than MSVC AddressSanitizer was
+validated on Windows only: the POSIX branch of the file backend compiles for Linux
+but was not exercised here, and no sanitizer other than MSVC AddressSanitizer was
 run.
 
 ## Validation performed at 1.0.0

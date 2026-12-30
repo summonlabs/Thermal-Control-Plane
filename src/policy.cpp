@@ -4,6 +4,8 @@
 
 #include "thermal_control_plane/policy.hpp"
 
+#include "policy_internal.hpp"
+
 #include <cstddef>
 
 namespace thermal_control_plane {
@@ -82,6 +84,41 @@ EscalationCause cause_for_headroom(HeadroomReason reason) {
 
 }  // namespace
 
+namespace detail {
+
+ScopeHeadroom evaluate_current_headroom(const ThermalLimitSet* limits, const ScopeEvidenceView& view,
+                                        TopologyGeneration topology_generation) {
+    ScopeHeadroom out = evaluate_headroom(limits, view);
+    if (limits != nullptr && !topology_generation.is_zero() &&
+        limits->topology_generation != topology_generation) {
+        for (std::size_t i = 0; i < kLimitKindCount; ++i) {
+            out.by_kind[i] =
+                unknown_headroom(HeadroomReason::GenerationMismatch, static_cast<LimitKind>(i + 1));
+        }
+        out.governing = unknown_headroom(HeadroomReason::GenerationMismatch, LimitKind::Advisory);
+    }
+    return out;
+}
+
+ModeCeiling ceiling_for_mode(const ThermalLimitSet& limits, ThermalMode mode) {
+    ModeCeiling out;
+    out.basis = ceiling_kind_for(mode);
+    while (true) {
+        if (limits[out.basis].defined) {
+            out.defined = true;
+            out.limit = limits[out.basis];
+            return out;
+        }
+        LimitKind lower = LimitKind::Advisory;
+        if (!next_lower_kind(out.basis, lower)) {
+            return out;
+        }
+        out.basis = lower;
+    }
+}
+
+}  // namespace detail
+
 ThermalPolicy ThermalPolicy::baseline(PolicyId id, PolicyGeneration generation) {
     ThermalPolicy policy;
     policy.id = id;
@@ -127,6 +164,16 @@ Status validate_policy(const ThermalPolicy& policy) {
     }
     if (policy.constrained_margin.milli_celsius < 0) {
         return Status::failure(ErrorCode::POLICY_INVALID, "constrained margin must not be negative");
+    }
+    if (policy.max_derate > BasisPoints::full()) {
+        return Status::failure(ErrorCode::POLICY_LIMIT_EXCEEDED,
+                               "derating ceiling exceeds 10000 basis points");
+    }
+    for (const BasisPoints step : policy.ladder.at) {
+        if (step > BasisPoints::full()) {
+            return Status::failure(ErrorCode::POLICY_LIMIT_EXCEEDED,
+                                   "derating ladder exceeds 10000 basis points");
+        }
     }
     if (policy.unknown_evidence_derate > policy.max_derate) {
         return Status::failure(ErrorCode::POLICY_INVALID,
@@ -174,7 +221,8 @@ PolicyOutcome evaluate_policy(const ThermalPolicy& policy,
             if (environment.evidence != nullptr) {
                 view = environment.evidence->view(scope, input.now, policy.freshness);
             }
-            out.scopes.push_back(evaluate_headroom(limits, view));
+            out.scopes.push_back(
+                detail::evaluate_current_headroom(limits, view, environment.topology_generation));
         }
     }
     out.facility = aggregate_headroom(out.scopes);
@@ -227,7 +275,7 @@ PolicyOutcome evaluate_policy(const ThermalPolicy& policy,
             reason.cause = cause_for_headroom(scope.governing.reason);
             reason.scope = scope.scope;
             consider(ThermalMode::Degraded, reason);
-            continue;
+            // A violation that a usable sensor measured counts although another sensor is missing.
         }
         for (std::size_t i = kLimitKindCount; i-- > 0;) {
             const Headroom& headroom = scope.by_kind[i];
@@ -263,10 +311,12 @@ PolicyOutcome evaluate_policy(const ThermalPolicy& policy,
 
     bool administrative_isolated_ignored = false;
     if (input.administrative_mode != ThermalMode::Normal) {
-        if (input.administrative_mode == ThermalMode::Isolated && policy.allow_automatic_isolation_exit &&
+        if (input.administrative_mode == ThermalMode::Isolated &&
+            input.current_mode == ThermalMode::Isolated && !input.administrative_hold &&
+            policy.allow_automatic_isolation_exit &&
             (environment.interlocks == nullptr ||
              !environment.interlocks->any_asserted(InterlockClass::Isolation))) {
-            // The policy allows the runtime to leave an administrative
+            // The facility is isolated, and the policy allows the runtime to leave an administrative
             // isolation on its own once the thermal state permits it.
             administrative_isolated_ignored = true;
         } else {
@@ -379,23 +429,10 @@ PolicyOutcome evaluate_policy(const ThermalPolicy& policy,
         const ThermalLimitSet* limits =
             environment.limits == nullptr ? nullptr : environment.limits->find(governing);
         if (limits != nullptr) {
-            LimitKind kind = ceiling_kind_for(mode);
-            while (true) {
-                const Threshold& threshold = (*limits)[kind];
-                if (threshold.defined) {
-                    out.envelope.ceiling_defined = true;
-                    out.envelope.ceiling = threshold;
-                    out.envelope.ceiling_basis = kind;
-                    break;
-                }
-                LimitKind lower = LimitKind::Advisory;
-                if (!next_lower_kind(kind, lower)) {
-                    out.envelope.ceiling_defined = false;
-                    out.envelope.ceiling_basis = kind;
-                    break;
-                }
-                kind = lower;
-            }
+            const detail::ModeCeiling ceiling = detail::ceiling_for_mode(*limits, mode);
+            out.envelope.ceiling_defined = ceiling.defined;
+            out.envelope.ceiling_basis = ceiling.basis;
+            out.envelope.ceiling = ceiling.limit;
             out.envelope.max_derate = policy.max_derate <= limits->max_derate ? policy.max_derate
                                                                              : limits->max_derate;
         }

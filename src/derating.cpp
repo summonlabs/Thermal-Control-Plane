@@ -30,6 +30,22 @@ DerateSelection select_derating(const DeratingLadder& ladder,
         out.limited_by_policy = out.derate != clamp(unknown_evidence_derate, max_derate) || max_derate != BasisPoints::full();
         out.basis = LimitKind::Advisory;
         out.basis_defined = false;
+        // A policy may give less for unknown evidence than for a violation. What a usable sensor
+        // measured beside a missing one keeps its rung.
+        for (std::size_t i = kLimitKindCount; i-- > 0;) {
+            const Headroom& measured = headroom.by_kind[i];
+            if (!measured.known() || !measured.over_limit) {
+                continue;
+            }
+            const auto kind = static_cast<LimitKind>(i + 1);
+            const BasisPoints rung = clamp(clamp(ladder[kind], max_derate), scope_ceiling);
+            if (rung > out.derate) {
+                out.derate = rung;
+                out.basis = kind;
+                out.basis_defined = true;
+            }
+            break;
+        }
         return out;
     }
 

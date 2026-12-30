@@ -134,7 +134,9 @@ struct ScopeHeadroom {
     /// Tightest defined headroom in the scope: the smallest delta across every
     /// defined threshold. It is therefore negative as soon as any declared
     /// threshold, including an advisory one, has been reached. Ties are broken
-    /// towards the more severe limit kind.
+    /// towards the more severe limit kind. Unknown as soon as one measurement
+    /// of the scope is unusable; by_kind then still holds what the usable ones
+    /// measured, so that a violation is never hidden.
     Headroom governing{};
     std::size_t sensors = 0;
     std::size_t fresh_measured = 0;

@@ -2,12 +2,15 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+#include <charconv>
+#include <cstdint>
+#include <exception>
+#include <filesystem>
 #include <iostream>
 #include <memory>
+#include <set>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "thermal_control_plane/runtime.hpp"
@@ -34,55 +37,85 @@ struct Arguments {
     int zones = 2;
     std::int32_t temperature = 90000;
     std::uint32_t derate = 3000;
+    std::uint32_t request = 3000;
     std::string store;
     std::string key = "cli-attempt-1";
 };
 
-bool parse(int argc, char** argv, Arguments& arguments) {
+/// A whole number inside the range, nothing else. Read as zero, a mistyped temperature would be a
+/// comfortable one.
+bool number(const std::string& flag, const std::string& text, std::int64_t lowest, std::int64_t highest,
+            std::int64_t& out) {
+    std::int64_t value = 0;
+    const char* const end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (text.empty() || parsed.ec != std::errc() || parsed.ptr != end || value < lowest || value > highest) {
+        std::cout << "option " << flag << " takes a whole number from " << lowest << " to " << highest
+                  << ", not '" << text << "'\n";
+        return false;
+    }
+    out = value;
+    return true;
+}
+
+bool parse(const std::string& command, int argc, char** argv, Arguments& arguments) {
+    const bool synthetic = command == "assess" || command == "authorize";
+    std::set<std::string> seen;
     for (int i = 2; i < argc; ++i) {
         const std::string flag = argv[i];
-        const auto next = [&](std::string& out) {
-            if (i + 1 >= argc) {
-                return false;
-            }
-            out = argv[++i];
-            return true;
-        };
-        std::string value;
-        if (flag == "--zones") {
-            if (!next(value)) {
-                return false;
-            }
-            arguments.zones = std::atoi(value.c_str());
-        } else if (flag == "--temperature") {
-            if (!next(value)) {
-                return false;
-            }
-            arguments.temperature = static_cast<std::int32_t>(std::atol(value.c_str()));
-        } else if (flag == "--derate") {
-            if (!next(value)) {
-                return false;
-            }
-            arguments.derate = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-        } else if (flag == "--request") {
-            if (!next(value)) {
-                return false;
-            }
-            arguments.derate = static_cast<std::uint32_t>(std::strtoul(value.c_str(), nullptr, 10));
-        } else if (flag == "--store") {
-            if (!next(arguments.store)) {
-                return false;
-            }
-        } else if (flag == "--key") {
-            if (!next(arguments.key)) {
-                return false;
-            }
-        } else {
-            std::cout << "unknown option: " << flag << "\n";
+        const bool known = synthetic ? flag == "--zones" || flag == "--temperature" ||
+                                           (command == "assess" && flag == "--derate") ||
+                                           (command == "authorize" && (flag == "--request" || flag == "--key"))
+                                     : flag == "--store";
+        if (!known) {
+            std::cout << "unknown option for " << command << ": " << flag << "\n";
             return false;
+        }
+        if (!seen.insert(flag).second) {
+            std::cout << "option given more than once: " << flag << "\n";
+            return false;
+        }
+        if (i + 1 >= argc) {
+            std::cout << "option without a value: " << flag << "\n";
+            return false;
+        }
+        const std::string value = argv[++i];
+        std::int64_t parsed = 0;
+        if (flag == "--zones") {
+            if (!number(flag, value, 1, static_cast<std::int64_t>(RuntimeBounds{}.max_limit_sets), parsed)) {
+                return false;
+            }
+            arguments.zones = static_cast<int>(parsed);
+        } else if (flag == "--temperature") {
+            if (!number(flag, value, Temperature::kAbsoluteZeroMilliC, Temperature::kMaxMilliC, parsed)) {
+                return false;
+            }
+            arguments.temperature = static_cast<std::int32_t>(parsed);
+        } else if (flag == "--derate" || flag == "--request") {
+            if (!number(flag, value, 0, BasisPoints::kFull, parsed)) {
+                return false;
+            }
+            (flag == "--derate" ? arguments.derate : arguments.request) = static_cast<std::uint32_t>(parsed);
+        } else if (flag == "--store") {
+            arguments.store = value;
+        } else {
+            arguments.key = value;
         }
     }
     return true;
+}
+
+/// True when a slot of the store exists. Opening a store creates its folder and its lock, which an
+/// inspection of a mistyped path must not do.
+bool store_exists(const std::string& store) {
+    for (const char* const slot : {".0.tcpslot", ".1.tcpslot"}) {
+        std::error_code ec;
+        const auto status = std::filesystem::status(std::filesystem::path(store + slot), ec);
+        if (status.type() != std::filesystem::file_type::not_found) {
+            return true;
+        }
+    }
+    return false;
 }
 
 struct Session {
@@ -204,7 +237,7 @@ int command_authorize(const Arguments& arguments) {
         return 2;
     }
     attempt.binding = binding.value();
-    attempt.requested_derate = BasisPoints::from_value_unchecked(arguments.derate);
+    attempt.requested_derate = BasisPoints::from_value_unchecked(arguments.request);
     const auto outcome = session->runtime->authorize(attempt);
     if (!outcome.has_value()) {
         std::cout << "outcome_error " << to_string(outcome.error().code) << " "
@@ -228,6 +261,10 @@ int command_inspect(const Arguments& arguments) {
     if (arguments.store.empty()) {
         std::cout << "inspect requires --store PATH\n";
         return 2;
+    }
+    if (!store_exists(arguments.store)) {
+        std::cout << "present 0\n";
+        return 0;
     }
     auto backend = std::make_unique<FileStorageBackend>(arguments.store);
     DurableStore store(std::move(backend));
@@ -275,6 +312,10 @@ int command_verify(const Arguments& arguments) {
         std::cout << "verify requires --store PATH\n";
         return 2;
     }
+    if (!store_exists(arguments.store)) {
+        std::cout << "resolved 0 slot 0\n";
+        return 0;
+    }
     auto backend = std::make_unique<FileStorageBackend>(arguments.store);
     DurableStore store(std::move(backend));
     const Status opened = store.open();
@@ -312,35 +353,42 @@ int command_verify(const Arguments& arguments) {
     return 0;
 }
 
-}  // namespace
-
-int main(int argc, char** argv) {
+int run(int argc, char** argv) {
     if (argc < 2) {
         print_usage();
         return 64;
     }
     const std::string command = argv[1];
-    Arguments arguments;
     if (command == "--help" || command == "-h" || command == "help") {
         print_usage();
         return 0;
     }
-    if (!parse(argc, argv, arguments)) {
+    int (*action)(const Arguments&) = command == "assess"      ? command_assess
+                                      : command == "authorize" ? command_authorize
+                                      : command == "inspect"   ? command_inspect
+                                      : command == "verify"    ? command_verify
+                                                               : nullptr;
+    Arguments arguments;
+    if (action == nullptr || !parse(command, argc, argv, arguments)) {
         print_usage();
         return 64;
     }
-    if (command == "assess") {
-        return command_assess(arguments);
+    return action(arguments);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    try {
+        const int code = run(argc, argv);
+        std::cout.flush();
+        if (!std::cout) {
+            std::cerr << "the output could not be written\n";
+            return code == 0 ? 2 : code;
+        }
+        return code;
+    } catch (const std::exception& error) {
+        std::cerr << "error: " << error.what() << "\n";
+        return 2;
     }
-    if (command == "authorize") {
-        return command_authorize(arguments);
-    }
-    if (command == "inspect") {
-        return command_inspect(arguments);
-    }
-    if (command == "verify") {
-        return command_verify(arguments);
-    }
-    print_usage();
-    return 64;
 }

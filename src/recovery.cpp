@@ -107,7 +107,9 @@ RecoveryGateState advance_recovery_gate(const RecoveryGateState& previous,
         out.target = step_down(input.current_mode);
     }
 
-    if (highest_sample > out.last_counted) {
+    // Sequences belong to their sensors: when the hottest sensor changes, the number may be a
+    // smaller one and is an advance of the evidence all the same.
+    if (!highest_sample.is_zero() && highest_sample != out.last_counted) {
         ++out.samples;
         out.last_counted = highest_sample;
     }

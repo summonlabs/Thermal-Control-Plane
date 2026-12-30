@@ -119,6 +119,10 @@ ObservationBatch SyntheticFacility::observe(Tick at,
             const auto value = Temperature::from_milli_celsius(temperature(i, derate));
             if (value.has_value()) {
                 observation.temperature = value.value();
+            } else {
+                // A reading nobody can have is a fault and not zero degrees.
+                observation.quality = ObservationQuality::Unavailable;
+                observation.reason = EvidenceReason::SensorFaulted;
             }
         }
         batch.observations.push_back(observation);

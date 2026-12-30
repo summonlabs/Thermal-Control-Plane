@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
+#include "policy_internal.hpp"
 #include "runtime_impl.hpp"
 
 #include <mutex>
@@ -11,6 +12,30 @@
 namespace thermal_control_plane {
 
 using namespace runtime_detail;
+
+namespace {
+
+/// True when a snapshot with every tail full still fits into one generation. Accepted anyway, the
+/// bounds would let every commit fail from the moment the tails are long enough.
+bool durable_bounds_fit(const RuntimeBounds& bounds) {
+    // Largest encoded size of one entry, see persistence.cpp.
+    constexpr std::uint64_t kInterlockBytes = 161;
+    constexpr std::uint64_t kDirectiveBytes = 137;
+    constexpr std::uint64_t kAuditBytes = 156;
+    constexpr std::uint64_t kReplayBytes = 640;
+    constexpr std::uint64_t kFixedBytes = 512;
+    for (const std::size_t entries :
+         {bounds.max_interlocks, bounds.max_directives, bounds.max_audit_records, bounds.max_replay_records}) {
+        if (entries > wire::kMaxCollectionElements) {
+            return false;
+        }
+    }
+    return kFixedBytes + bounds.max_interlocks * kInterlockBytes + bounds.max_directives * kDirectiveBytes +
+               bounds.max_audit_records * kAuditBytes + bounds.max_replay_records * kReplayBytes <=
+           kMaxStorePayloadBytes;
+}
+
+}  // namespace
 
 ThermalRuntime::ThermalRuntime() : impl_(std::make_unique<Impl>()) {}
 
@@ -36,6 +61,10 @@ Result<std::unique_ptr<ThermalRuntime>> ThermalRuntime::create(RuntimeOptions op
         if (value == 0 || value > kMaxBoundEntries) {
             return Error{ErrorCode::INVALID_ARGUMENT, "runtime bound is zero or beyond the supported maximum"};
         }
+    }
+    if (!options.store_path.empty() && !durable_bounds_fit(bounds)) {
+        return Error{ErrorCode::INVALID_ARGUMENT,
+                     "runtime bounds exceed what one durable generation can hold"};
     }
     if (options.initial_epoch.is_zero() || options.initial_topology_generation.is_zero() ||
         options.initial_evidence_generation.is_zero()) {
@@ -100,19 +129,20 @@ Status ThermalRuntime::close() {
         return Status::success();
     }
     const Tick at = state.clock->now();
+    Status committed = Status::success();
     if (!state.store_faulted) {
         AuditInput closing;
         closing.kind = AuditKind::Closed;
         closing.mode = state.mode_record.mode;
         closing.detail = "runtime closed";
         push_audit(state, at, closing);
-        static_cast<void>(commit_locked(state));
+        committed = commit_locked(state);
     }
     state.closed = true;
     if (state.store != nullptr) {
         state.store->close();
     }
-    return Status::success();
+    return committed;
 }
 
 Result<RecoveryReport> ThermalRuntime::recover() {
@@ -130,6 +160,13 @@ Result<RecoveryReport> ThermalRuntime::recover() {
     }
     const Tick at = state.clock->now();
     RecoveryReport report;
+    if (!loaded.value().present && !state.commit.is_zero()) {
+        // Generations were published here and are gone. Going on would restart the commit
+        // sequence below what was already acknowledged.
+        state.store_faulted = true;
+        state.fault_detail = "the durable generations have disappeared";
+        return Error{ErrorCode::STORE_CORRUPT, state.fault_detail};
+    }
     if (loaded.value().present) {
         restore_authority(state, loaded.value().snapshot, at, true);
         report.recovered = true;
@@ -242,7 +279,8 @@ Result<FacilityHeadroom> ThermalRuntime::headroom() {
     const FreshnessWindow window = state.policy_present ? state.policy.freshness : FreshnessWindow{};
     std::vector<ScopeHeadroom> scopes;
     for (const ScopeRef& scope : state.limits.scopes()) {
-        scopes.push_back(evaluate_headroom(state.limits.find(scope), state.evidence.view(scope, at, window)));
+        scopes.push_back(detail::evaluate_current_headroom(
+            state.limits.find(scope), state.evidence.view(scope, at, window), state.topology_generation));
     }
     return aggregate_headroom(scopes);
 }

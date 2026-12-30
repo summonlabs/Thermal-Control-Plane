@@ -2,6 +2,7 @@
 // Copyright 2026 Summon Software Labs.
 // Licensed under the Apache License, Version 2.0.
 
+#include "policy_internal.hpp"
 #include "runtime_impl.hpp"
 
 #include <mutex>
@@ -66,6 +67,15 @@ std::optional<Error> fence(const Impl& state, const AuthorityBinding& binding) {
     return std::nullopt;
 }
 
+const ScopeHeadroom* find_scope(const PolicyOutcome& assessment, const ScopeRef& scope) {
+    for (const ScopeHeadroom& candidate : assessment.scopes) {
+        if (candidate.scope == scope) {
+            return &candidate;
+        }
+    }
+    return nullptr;
+}
+
 BasisPoints scope_ceiling(const ThermalPolicy& policy, const ThermalLimitSet* limits) {
     BasisPoints ceiling = policy.max_derate;
     if (limits != nullptr && limits->max_derate < ceiling) {
@@ -113,7 +123,7 @@ Status ThermalRuntime::install_policy(const ThermalPolicy& policy, PolicyGenerat
     audit.mode = state.mode_record.mode;
     audit.detail = "policy generation " + std::to_string(policy.generation.value);
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "a policy install");
     return commit_locked(state);
 }
 
@@ -143,7 +153,7 @@ Status ThermalRuntime::publish_limits(const ThermalLimitSet& limits) {
     audit.mode = state.mode_record.mode;
     audit.detail = "limits for " + to_string(limits.scope);
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "a limit publication");
     return commit_locked(state);
 }
 
@@ -165,7 +175,7 @@ Status ThermalRuntime::remove_limits(ScopeRef scope, LimitGeneration generation)
     audit.mode = state.mode_record.mode;
     audit.detail = "limits withdrawn for " + to_string(scope);
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "a limit withdrawal");
     return commit_locked(state);
 }
 
@@ -237,7 +247,7 @@ Result<IngestReport> ThermalRuntime::ingest(const ObservationBatch& batch) {
         AuditInput transition;
         transition.kind = AuditKind::ModeTransition;
         transition.mode = state.mode_record.mode;
-        transition.detail = "mode escalated by incoming evidence";
+        transition.detail = "mode changed by incoming evidence";
         push_audit(state, at, transition);
     }
     const Status committed = commit_locked(state);
@@ -270,7 +280,7 @@ Status ThermalRuntime::advance_evidence_generation(EvidenceGeneration expected_c
     audit.detail = "evidence generation " + std::to_string(next.value) + " topology " +
                    std::to_string(topology_generation.value);
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "an evidence generation advance");
     return commit_locked(state);
 }
 
@@ -304,6 +314,11 @@ Status ThermalRuntime::declare_interlock_baseline(TopologyGeneration topology_ge
         }
     }
     const Tick at = state.clock->now();
+    for (const Interlock& interlock : asserted) {
+        if (interlock.observed_at > at) {
+            return Status::failure(ErrorCode::EVIDENCE_FUTURE, "interlock is stamped ahead of the clock");
+        }
+    }
     const Status replaced = state.interlocks.replace_all(asserted);
     if (!replaced.ok()) {
         return replaced;
@@ -315,7 +330,7 @@ Status ThermalRuntime::declare_interlock_baseline(TopologyGeneration topology_ge
     audit.mode = state.mode_record.mode;
     audit.detail = "interlock baseline with " + std::to_string(asserted.size()) + " asserted";
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "an interlock baseline");
     return commit_locked(state);
 }
 
@@ -338,11 +353,16 @@ Status ThermalRuntime::apply_interlock(const Interlock& interlock) {
         return Status::failure(ErrorCode::FUTURE_TOPOLOGY_GENERATION,
                                "interlock update names an unknown topology generation");
     }
+    // Recorded with a stamp of the future, a clear would refuse every later assertion as an older
+    // statement.
+    const Tick at = state.clock->now();
+    if (interlock.observed_at > at) {
+        return Status::failure(ErrorCode::EVIDENCE_FUTURE, "interlock is stamped ahead of the clock");
+    }
     const Status applied = state.interlocks.apply(interlock);
     if (!applied.ok()) {
         return applied;
     }
-    const Tick at = state.clock->now();
     state.revision = state.revision.next();
     AuditInput audit;
     audit.kind = AuditKind::InterlockChanged;
@@ -350,7 +370,7 @@ Status ThermalRuntime::apply_interlock(const Interlock& interlock) {
     audit.detail = std::string("interlock ") + std::string(to_string(interlock.klass)) + " " +
                    std::string(to_string(interlock.state));
     push_audit(state, at, audit);
-    static_cast<void>(apply_outcome(state, evaluate_locked(state, at), at));
+    apply_and_audit(state, evaluate_locked(state, at), at, "an interlock update");
     return commit_locked(state);
 }
 
@@ -392,12 +412,22 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
     if (!attempt.key.valid()) {
         return Error{ErrorCode::INVALID_KEY, "attempt has no idempotency key"};
     }
+    // Values outside of the enumerations are no request at all. Recorded, they would make the
+    // durable generation unreadable.
+    if (attempt.kind < AttemptKind::AssessFacility || attempt.kind > AttemptKind::AcknowledgeDirective ||
+        attempt.authority < AuthorityClass::Automatic || attempt.authority > AuthorityClass::Operator ||
+        !is_valid_mode(static_cast<std::uint8_t>(attempt.requested_mode)) ||
+        attempt.coordination_kind < CoordinationKind::PlacementConstraint ||
+        attempt.coordination_kind > CoordinationKind::MaintenanceWindowNotice) {
+        return Error{ErrorCode::INVALID_ARGUMENT, "attempt carries an unknown enumeration value"};
+    }
     const auto digest = encode_attempt_digest(attempt);
     if (!digest.has_value()) {
         return digest.error();
     }
 
     const Tick at = state.clock->now();
+    const StateRevision revision_before = state.revision;
 
     const auto refuse = [&](ErrorCode code, std::string detail,
                             bool record) -> Result<AuthorityOutcome> {
@@ -407,7 +437,7 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.detail = std::move(detail);
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
-        outcome.revision_before = state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = state.mode_record.mode;
         outcome.required_mode = state.mode_record.required;
@@ -498,8 +528,10 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         return refuse(ErrorCode::EVIDENCE_REQUIRED,
                       "no interlock baseline has been declared for this facility", true);
     }
+    // The mode belongs to the whole facility, whatever scope the attempt names.
+    const bool facility_reach = attempt.facility_wide || attempt.kind == AttemptKind::RequestMode;
     for (const Interlock& interlock : state.interlocks.asserted()) {
-        if (!scope_affected(interlock, attempt.facility_wide, attempt.scope)) {
+        if (!scope_affected(interlock, facility_reach, attempt.scope)) {
             continue;
         }
         if (interlock.klass == InterlockClass::Maintenance && attempt.authority == AuthorityClass::Operator) {
@@ -517,10 +549,6 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
                                 attempt.kind == AttemptKind::RequestMode ||
                                 attempt.kind == AttemptKind::RequestCoordination;
     const PolicyOutcome assessment = evaluate_locked(state, at);
-    if (needs_evidence && assessment.facility.state != HeadroomState::Known) {
-        return refuse(code_for_headroom(assessment.facility.reason),
-                      describe_headroom(assessment.facility), true);
-    }
 
     const bool mode_changed = apply_outcome(state, assessment, at);
     if (mode_changed) {
@@ -531,6 +559,12 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         transition.detail = "mode changed by policy evaluation";
         push_audit(state, at, transition);
     }
+    // Refused after the evaluation took effect: evidence that became unusable escalates the
+    // facility whether or not the attempt succeeds.
+    if (needs_evidence && assessment.facility.state != HeadroomState::Known) {
+        return refuse(code_for_headroom(assessment.facility.reason),
+                      describe_headroom(assessment.facility), true);
+    }
 
     if (attempt.kind == AttemptKind::AssessFacility) {
         AuthorityOutcome outcome;
@@ -539,7 +573,7 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.detail = "assessment";
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
-        outcome.revision_before = state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = assessment.mode;
         outcome.required_mode = assessment.required_mode;
@@ -560,16 +594,16 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
             audit.request = attempt.request;
             audit.attempt = attempt.attempt;
             audit.mode = assessment.mode;
-            audit.detail = "assessment with a mandatory mode escalation";
+            audit.detail = "assessment with a mode change";
             push_audit(state, at, audit);
-            return finish_grant(outcome, false);
+            return finish_grant(outcome, true);
         }
         outcome.commit = state.commit.value;
         outcome.durable = state.store != nullptr;
         return outcome;
     }
 
-    if (attempt.kind == AttemptKind::RequestDerate) {
+    if (needs_evidence) {
         if (attempt.facility_wide && !attempt.scope.is_zero()) {
             return refuse(ErrorCode::INVALID_ARGUMENT,
                           "a facility-wide attempt must not name a scope", true);
@@ -577,43 +611,26 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         if (!attempt.facility_wide && attempt.scope.is_zero()) {
             return refuse(ErrorCode::INVALID_ARGUMENT, "a scope-bound attempt must name a scope", true);
         }
-        const ThermalLimitSet* scoped_limits = nullptr;
-        if (!attempt.facility_wide) {
-            scoped_limits = state.limits.find(attempt.scope);
-            if (scoped_limits == nullptr) {
-                return refuse(ErrorCode::UNKNOWN_LIMIT_SET,
-                              "no limits are published for the requested scope", true);
-            }
+    }
+    if (attempt.kind == AttemptKind::RequestDerate) {
+        // A facility-wide directive is issued for the scope that requires the most.
+        const ScopeRef target_scope = attempt.facility_wide ? assessment.derate_scope : attempt.scope;
+        const ThermalLimitSet* const target_limits = state.limits.find(target_scope);
+        const ScopeHeadroom* const target_headroom = find_scope(assessment, target_scope);
+        if (target_limits == nullptr || target_headroom == nullptr) {
+            return refuse(ErrorCode::UNKNOWN_LIMIT_SET,
+                          "no limits are published for the requested scope", true);
         }
-        if (attempt.requested_derate > scope_ceiling(state.policy, scoped_limits)) {
+        if (attempt.requested_derate > scope_ceiling(state.policy, target_limits)) {
             return refuse(ErrorCode::DERATE_OUT_OF_BOUNDS,
                           "requested derating exceeds the authority ceiling", true);
         }
-
-        BasisPoints required = assessment.required_derate;
-        ScopeRef target_scope = assessment.derate_scope;
-        bool from_unknown = assessment.derate_from_unknown_evidence;
-        bool limited = assessment.derate_limited_by_policy;
-        if (!attempt.facility_wide) {
-            const ScopeHeadroom* headroom = nullptr;
-            for (const ScopeHeadroom& scope : assessment.scopes) {
-                if (scope.scope == attempt.scope) {
-                    headroom = &scope;
-                    break;
-                }
-            }
-            if (headroom == nullptr) {
-                return refuse(ErrorCode::UNKNOWN_SCOPE,
-                              "the requested scope has no published limits", true);
-            }
-            const DerateSelection selection = select_derating(
-                state.policy.ladder, state.policy.max_derate, state.policy.unknown_evidence_derate,
-                *headroom, scoped_limits);
-            required = selection.derate;
-            target_scope = attempt.scope;
-            from_unknown = selection.from_unknown_evidence;
-            limited = selection.limited_by_policy;
-        }
+        const DerateSelection selection =
+            select_derating(state.policy.ladder, state.policy.max_derate,
+                            state.policy.unknown_evidence_derate, *target_headroom, target_limits);
+        const BasisPoints required = selection.derate;
+        const bool from_unknown = selection.from_unknown_evidence;
+        const bool limited = selection.limited_by_policy;
         if (attempt.requested_derate < required) {
             return refuse(ErrorCode::DERATE_INSUFFICIENT,
                           "requested derating is below what current evidence requires", true);
@@ -629,23 +646,29 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         directive.facility_wide = attempt.facility_wide;
         directive.requested = attempt.requested_derate;
         directive.granted = attempt.requested_derate;
-        directive.basis = assessment.envelope.ceiling_basis;
-        directive.basis_defined = assessment.envelope.ceiling_defined;
+        // The basis is the threshold the scope has reached: the directive is borne out when the
+        // scope is back below it. Without one it is the ceiling of the scope in this mode.
+        if (selection.basis_defined) {
+            directive.basis = selection.basis;
+            directive.basis_defined = true;
+            directive.limit = (*target_limits)[selection.basis];
+        } else {
+            const detail::ModeCeiling ceiling = detail::ceiling_for_mode(*target_limits, assessment.mode);
+            directive.basis = ceiling.basis;
+            directive.basis_defined = ceiling.defined;
+            directive.limit = ceiling.limit;
+        }
         directive.from_unknown_evidence = from_unknown;
         directive.limited_by_policy = limited;
-        directive.limit = assessment.envelope.ceiling;
         directive.policy_generation = state.policy.generation;
         directive.topology_generation = state.topology_generation;
         directive.evidence_generation = state.evidence_generation;
         directive.revision = state.revision;
         directive.issued_at = at;
         directive.authority = attempt.authority;
-        for (const ScopeHeadroom& scope : assessment.scopes) {
-            if (scope.scope == target_scope && scope.has_hottest) {
-                directive.observed = scope.hottest;
-                directive.observed_sequence = scope.hottest_sequence;
-                break;
-            }
+        if (target_headroom->has_hottest) {
+            directive.observed = target_headroom->hottest;
+            directive.observed_sequence = target_headroom->hottest_sequence;
         }
         push_directive(state, directive);
 
@@ -666,7 +689,7 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
         outcome.directive = directive.id;
-        outcome.revision_before = state.revision.value == 0 ? state.revision : state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = assessment.mode;
         outcome.required_mode = assessment.required_mode;
@@ -694,13 +717,16 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
             outcome.detail = "requested mode is already authoritative";
             outcome.request = attempt.request;
             outcome.attempt = attempt.attempt;
-            outcome.revision_before = state.revision;
+            outcome.revision_before = revision_before;
             outcome.revision_after = state.revision;
             outcome.mode = state.mode_record.mode;
             outcome.required_mode = assessment.required_mode;
             outcome.cause = state.mode_record.cause;
             outcome.envelope = assessment.envelope;
             outcome.decided_at = at;
+            if (mode_changed) {
+                return finish_grant(outcome, true);
+            }
             outcome.commit = state.commit.value;
             outcome.durable = state.store != nullptr;
             return outcome;
@@ -716,6 +742,11 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         }
         state.mode_record.mode = requested;
         state.mode_record.changed_at = at;
+        state.mode_record.cause = requested == ThermalMode::Maintenance ? EscalationCause::MaintenanceWindow
+                                                                        : EscalationCause::OperatorDirective;
+        state.mode_record.reason_scope = ScopeRef{};
+        state.mode_record.reason_limit = LimitKind::Advisory;
+        state.mode_record.reason_limit_defined = false;
         if (requested == ThermalMode::Maintenance || requested == ThermalMode::Isolated) {
             state.administrative_mode = requested;
             state.administrative_hold = true;
@@ -735,12 +766,12 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.detail = "mode transition granted";
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
-        outcome.revision_before = state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = requested;
         outcome.required_mode = assessment.required_mode;
         outcome.escalated = true;
-        outcome.cause = assessment.reason.cause;
+        outcome.cause = state.mode_record.cause;
         outcome.envelope = assessment.envelope;
         outcome.envelope.mode = requested;
         outcome.envelope.revision = state.revision;
@@ -749,6 +780,20 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
     }
 
     if (attempt.kind == AttemptKind::RequestCoordination) {
+        // A notice about one scope carries the numbers of that scope.
+        const ScopeHeadroom* scoped = nullptr;
+        BasisPoints derate = assessment.required_derate;
+        if (!attempt.facility_wide) {
+            const ThermalLimitSet* const limits = state.limits.find(attempt.scope);
+            scoped = find_scope(assessment, attempt.scope);
+            if (limits == nullptr || scoped == nullptr) {
+                return refuse(ErrorCode::UNKNOWN_LIMIT_SET,
+                              "no limits are published for the requested scope", true);
+            }
+            derate = select_derating(state.policy.ladder, state.policy.max_derate,
+                                     state.policy.unknown_evidence_derate, *scoped, limits)
+                         .derate;
+        }
         if (state.outbound.size() >= state.options.bounds.max_outbound) {
             return refuse(ErrorCode::RESOURCE_EXHAUSTED,
                           "the outbound coordination queue is full", true);
@@ -762,10 +807,10 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         request.scope = attempt.facility_wide ? assessment.envelope.scope : attempt.scope;
         request.mode = assessment.mode;
         request.required_mode = assessment.required_mode;
-        request.derate = assessment.required_derate;
-        request.headroom_state = assessment.facility.state;
-        request.headroom_reason = assessment.facility.reason;
-        request.headroom = assessment.facility.worst_delta;
+        request.derate = derate;
+        request.headroom_state = scoped != nullptr ? scoped->governing.state : assessment.facility.state;
+        request.headroom_reason = scoped != nullptr ? scoped->governing.reason : assessment.facility.reason;
+        request.headroom = scoped != nullptr ? scoped->governing.delta : assessment.facility.worst_delta;
         request.binding.process = state.incarnation;
         request.binding.epoch = state.epoch;
         request.binding.policy = state.policy.generation;
@@ -773,14 +818,13 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         request.binding.evidence = state.evidence_generation;
         request.binding.revision = state.revision;
         request.issued_at = at;
-        state.outbound.push_back(request);
 
         AuditInput audit;
         audit.kind = AuditKind::CoordinationEmitted;
         audit.request = attempt.request;
         audit.attempt = attempt.attempt;
         audit.mode = assessment.mode;
-        audit.derate = assessment.required_derate;
+        audit.derate = derate;
         audit.detail = std::string("coordination ") + std::string(to_string(attempt.coordination_kind));
         push_audit(state, at, audit);
 
@@ -790,17 +834,22 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.detail = "coordination request emitted";
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
-        outcome.revision_before = state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = assessment.mode;
         outcome.required_mode = assessment.required_mode;
         outcome.cause = assessment.reason.cause;
-        outcome.granted_derate = assessment.required_derate;
+        outcome.granted_derate = derate;
         outcome.envelope = assessment.envelope;
         outcome.envelope.revision = state.revision;
         outcome.coordination = request;
         outcome.decided_at = at;
-        return finish_grant(outcome, true);
+        // Queued once the grant is durable: an attempt that failed has emitted nothing.
+        auto granted = finish_grant(outcome, true);
+        if (granted.has_value()) {
+            state.outbound.push_back(request);
+        }
+        return granted;
     }
 
     // AcknowledgeDirective.
@@ -826,10 +875,13 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
         outcome.request = attempt.request;
         outcome.attempt = attempt.attempt;
         outcome.directive = target->id;
-        outcome.revision_before = state.revision;
+        outcome.revision_before = revision_before;
         outcome.revision_after = state.revision;
         outcome.mode = state.mode_record.mode;
         outcome.decided_at = at;
+        if (mode_changed) {
+            return finish_grant(outcome, true);
+        }
         outcome.commit = state.commit.value;
         outcome.durable = state.store != nullptr;
         return outcome;
@@ -853,7 +905,7 @@ Result<AuthorityOutcome> ThermalRuntime::authorize(const AuthorityAttempt& attem
     outcome.request = attempt.request;
     outcome.attempt = attempt.attempt;
     outcome.directive = target->id;
-    outcome.revision_before = state.revision;
+    outcome.revision_before = revision_before;
     outcome.revision_after = state.revision;
     outcome.mode = state.mode_record.mode;
     outcome.decided_at = at;
@@ -865,6 +917,11 @@ Result<VerificationResult> ThermalRuntime::verify_directive(DirectiveId directiv
     Impl& state = *impl_;
     if (state.closed) {
         return Error{ErrorCode::RUNTIME_CLOSED, "runtime is closed"};
+    }
+    // Recording the verification would publish the state a failed commit left behind.
+    if (state.store_faulted) {
+        return Error{ErrorCode::STORE_IO,
+                     "durable store is faulted; recover the runtime before verifying a directive"};
     }
     const Tick at = state.clock->now();
     const DeratingDirective* directive = nullptr;
@@ -929,7 +986,10 @@ Result<VerificationResult> ThermalRuntime::verify_directive(DirectiveId directiv
     result.sensor = view.hottest_sensor;
     result.sequence = view.hottest_sequence;
     result.observed_at = view.hottest_at;
-    if (view.hottest_sequence <= directive->observed_sequence || view.hottest_at < directive->issued_at) {
+    // Sequences start again with every evidence generation; the stamp decides across them.
+    const bool comparable = directive->evidence_generation == state.evidence_generation;
+    if ((comparable && view.hottest_sequence <= directive->observed_sequence) ||
+        view.hottest_at < directive->issued_at) {
         result.state = VerificationState::Unproven;
         result.code = ErrorCode::VERIFICATION_UNPROVEN;
         result.detail = "the newest observation is not newer than the directive";
@@ -944,6 +1004,13 @@ Result<VerificationResult> ThermalRuntime::verify_directive(DirectiveId directiv
         result.state = VerificationState::Unproven;
         result.code = ErrorCode::LIMIT_UNDEFINED;
         result.detail = "the directive has no defined basis limit";
+        return record(result);
+    }
+    if (view.hottest.milli_celsius() < threshold.milli_celsius &&
+        view.fresh_measured + view.derived < view.sensors) {
+        result.state = VerificationState::Unproven;
+        result.code = ErrorCode::VERIFICATION_UNPROVEN;
+        result.detail = "another sensor of the directive scope has no usable observation";
         return record(result);
     }
     if (view.hottest.milli_celsius() < threshold.milli_celsius) {

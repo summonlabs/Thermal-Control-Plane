@@ -31,7 +31,7 @@ struct RecoveryGateState {
     Tick favorable_since{};
     /// Distinct evidence advances counted in the current run.
     std::uint32_t samples = 0;
-    /// Highest evidence sequence counted, so repeated evaluation is idempotent.
+    /// Evidence sequence counted last, so repeated evaluation is idempotent.
     ObservationSequence last_counted{};
     /// True when the dwell and sample requirements are both met.
     bool satisfied = false;

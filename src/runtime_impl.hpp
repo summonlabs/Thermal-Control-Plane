@@ -277,6 +277,19 @@ inline PolicyOutcome evaluate_locked(const Impl& state, Tick at) {
 inline bool apply_outcome(Impl& state, const PolicyOutcome& outcome, Tick at) {
     bool changed = false;
     if (outcome.mode != state.mode_record.mode) {
+        // Isolation is left by an operator, unless the policy lets the runtime do it. The operator's
+        // statement follows: an isolation an interlock asked for stays until it is released, and an
+        // automatic exit is not undone by the statement it came from.
+        if (state.mode_record.mode == ThermalMode::Isolated &&
+            state.administrative_mode == ThermalMode::Isolated) {
+            state.administrative_mode = ThermalMode::Normal;
+            state.administrative_hold = false;
+        } else if (outcome.mode == ThermalMode::Isolated &&
+                   state.administrative_mode != ThermalMode::Isolated &&
+                   !state.policy.allow_automatic_isolation_exit) {
+            state.administrative_mode = ThermalMode::Isolated;
+            state.administrative_hold = false;
+        }
         state.mode_record.mode = outcome.mode;
         state.mode_record.changed_at = at;
         changed = true;
@@ -290,6 +303,19 @@ inline bool apply_outcome(Impl& state, const PolicyOutcome& outcome, Tick at) {
     state.last_outcome = outcome;
     state.have_last_outcome = true;
     return changed;
+}
+
+/// Apply an evaluation and leave a record of the transition it caused.
+inline void apply_and_audit(Impl& state, const PolicyOutcome& outcome, Tick at, std::string_view cause) {
+    if (!apply_outcome(state, outcome, at)) {
+        return;
+    }
+    AuditInput transition;
+    transition.kind = AuditKind::ModeTransition;
+    transition.mode = outcome.mode;
+    transition.detail =
+        std::string("mode ") + std::string(to_string(outcome.mode)) + " after " + std::string(cause);
+    push_audit(state, at, transition);
 }
 
 inline Result<std::vector<std::byte>> encode_attempt_digest(const AuthorityAttempt& attempt) {
@@ -335,7 +361,15 @@ inline void restore_authority(Impl& state, const ThermalSnapshot& snapshot, Tick
     state.gate = RecoveryGateState{};
     state.gate.target = step_down(snapshot.mode.mode);
     state.interlock_baseline_declared = snapshot.interlock_baseline_declared;
-    const Status replaced = state.interlocks.replace_all(snapshot.interlocks);
+    // The clock of an earlier boot may have been ahead of this one. Its stamps would refuse every
+    // later statement about the interlock, an assertion included, as an older one.
+    std::vector<Interlock> interlocks = snapshot.interlocks;
+    for (Interlock& interlock : interlocks) {
+        if (interlock.observed_at > at) {
+            interlock.observed_at = at.is_zero() ? Tick{1} : at;
+        }
+    }
+    const Status replaced = state.interlocks.replace_all(interlocks);
     static_cast<void>(replaced);
     state.next_directive_id = snapshot.next_directive_id;
     state.next_audit_sequence = snapshot.next_audit_sequence;
@@ -350,6 +384,7 @@ inline void restore_authority(Impl& state, const ThermalSnapshot& snapshot, Tick
     } else {
         const Status reset = state.evidence.reset(snapshot.evidence_generation, snapshot.topology_generation);
         static_cast<void>(reset);
+        state.evidence.require_revalidation(at);
     }
     state.evidence_generation = snapshot.evidence_generation;
     state.topology_generation = snapshot.topology_generation;
@@ -363,7 +398,8 @@ inline bool scope_affected(const Interlock& interlock, bool facility_wide, const
     if (interlock.facility_wide) {
         return true;
     }
-    if (facility_wide) {
+    // Without a scope nothing says that the request leaves this one alone.
+    if (facility_wide || scope.is_zero()) {
         return true;
     }
     return interlock.scope == scope;

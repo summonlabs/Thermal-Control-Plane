@@ -67,11 +67,14 @@ Result<std::int64_t> checked_mul(std::int64_t a, std::int64_t b) {
     if (b == -1 && a == kInt64Min) {
         return Error{ErrorCode::ARITHMETIC_OVERFLOW, "signed multiplication overflow"};
     }
-    const std::int64_t product = a * b;
-    if (product / b != a) {
+    // Asked before the multiplication: an overflow of it is undefined, and a check behind it is
+    // one a compiler may leave out.
+    const bool too_large = a > 0 ? (b > 0 ? a > kInt64Max / b : b < kInt64Min / a)
+                                 : (b > 0 ? a < kInt64Min / b : b < kInt64Max / a);
+    if (too_large) {
         return Error{ErrorCode::ARITHMETIC_OVERFLOW, "signed multiplication overflow"};
     }
-    return product;
+    return a * b;
 }
 
 Result<Temperature> Temperature::from_milli_celsius(std::int64_t milli_celsius) {

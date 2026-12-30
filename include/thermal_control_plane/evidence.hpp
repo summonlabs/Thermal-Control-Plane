@@ -159,6 +159,9 @@ struct ScopeEvidenceView {
     std::size_t future_measured = 0;
     std::size_t not_measured = 0;
     std::size_t awaiting_revalidation = 0;
+    /// Sensors that carry a derived value. They are part of not_measured and neither add
+    /// evidence nor take any away.
+    std::size_t derived = 0;
 
     /// Hottest fresh measured temperature, when one exists.
     bool has_hottest = false;
@@ -234,7 +237,8 @@ public:
     /// Recovery from durable state uses this: any measurement stamped before
     /// the recovery point is retained for explanation but is not current
     /// evidence, no matter when it is delivered. The mark clears as soon as an
-    /// observation stamped at or after the recovery point is applied.
+    /// observation stamped at or after the recovery point is applied; the
+    /// observations of other sensors from before that point stay unusable.
     void require_revalidation(Tick at) noexcept;
     [[nodiscard]] bool revalidation_required() const noexcept { return revalidation_required_; }
     [[nodiscard]] Tick revalidation_tick() const noexcept { return revalidation_tick_; }
@@ -249,6 +253,8 @@ private:
     TopologyGeneration topology_generation_{};
     bool revalidation_required_ = false;
     Tick revalidation_tick_{};
+    /// Latest recovery point. No observation stamped before it is current.
+    Tick recovery_point_{};
     std::map<SensorRef, SensorSlot> slots_;
     std::map<ScopeRef, ScopeIndex> scope_index_;
 };

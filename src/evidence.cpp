@@ -22,6 +22,12 @@ bool same_payload(const TemperatureObservation& a, const TemperatureObservation&
            a.quality == b.quality && a.reason == b.reason;
 }
 
+bool is_known(ObservationQuality quality) {
+    return quality >= ObservationQuality::Measured && quality <= ObservationQuality::Indeterminate;
+}
+
+bool is_known(EvidenceReason reason) { return reason <= EvidenceReason::FutureObservation; }
+
 bool is_measured(const TemperatureObservation& obs) {
     return obs.quality == ObservationQuality::Measured;
 }
@@ -46,6 +52,7 @@ Status EvidenceStore::reset(EvidenceGeneration generation, TopologyGeneration to
     scope_index_.clear();
     revalidation_required_ = false;
     revalidation_tick_ = Tick{};
+    recovery_point_ = Tick{};
     return Status::success();
 }
 
@@ -135,6 +142,13 @@ Result<IngestReport> EvidenceStore::ingest(const ObservationBatch& batch, Tick n
         }
         if (obs.observed_at > now) {
             return Error{ErrorCode::EVIDENCE_FUTURE, "observation is stamped ahead of the clock"};
+        }
+        if (!is_known(obs.quality) || !is_known(obs.reason)) {
+            return Error{ErrorCode::INVALID_ARGUMENT, "observation carries an unknown quality or reason"};
+        }
+        if (obs.temperature.milli_celsius() < Temperature::kAbsoluteZeroMilliC ||
+            obs.temperature.milli_celsius() > Temperature::kMaxMilliC) {
+            return Error{ErrorCode::OUT_OF_RANGE, "observation is outside of the temperature range"};
         }
         if (is_measured(obs)) {
             if (obs.reason != EvidenceReason::None) {
@@ -248,6 +262,8 @@ ScopeEvidenceView EvidenceStore::view(ScopeRef scope, Tick now, FreshnessWindow 
         return out;
     }
     out.empty = index->second.sensors.empty();
+    EvidenceReason derived_reason = EvidenceReason::None;
+    SensorRef derived_sensor{};
     for (const auto& entry : index->second.sensors) {
         const auto slot = slots_.find(entry.first);
         if (slot == slots_.end() || !slot->second.present) {
@@ -262,7 +278,7 @@ ScopeEvidenceView EvidenceStore::view(ScopeRef scope, Tick now, FreshnessWindow 
             out.scope_generation_mixed = true;
         }
         const FreshnessState freshness = classify_freshness(now, obs.observed_at, window);
-        const bool pre_recovery = revalidation_required_ && obs.observed_at < revalidation_tick_;
+        const bool pre_recovery = obs.observed_at < recovery_point_;
 
         if (is_measured(obs) && freshness == FreshnessState::Fresh && !pre_recovery) {
             ++out.fresh_measured;
@@ -281,6 +297,14 @@ ScopeEvidenceView EvidenceStore::view(ScopeRef scope, Tick now, FreshnessWindow 
         if (pre_recovery) {
             ++out.awaiting_revalidation;
             reason = EvidenceReason::AwaitingRevalidation;
+        } else if (obs.quality == ObservationQuality::Derived) {
+            ++out.not_measured;
+            ++out.derived;
+            if (derived_reason == EvidenceReason::None) {
+                derived_reason = obs.reason;
+                derived_sensor = obs.sensor;
+            }
+            continue;
         } else if (!is_measured(obs)) {
             ++out.not_measured;
             reason = obs.reason;
@@ -300,6 +324,10 @@ ScopeEvidenceView EvidenceStore::view(ScopeRef scope, Tick now, FreshnessWindow 
             out.primary_reason_sensor = obs.sensor;
         }
     }
+    if (out.primary_reason == EvidenceReason::None && out.fresh_measured == 0) {
+        out.primary_reason = derived_reason;
+        out.primary_reason_sensor = derived_sensor;
+    }
     out.all_fresh_measured = !out.empty && out.fresh_measured == out.sensors;
     return out;
 }
@@ -318,6 +346,9 @@ void EvidenceStore::require_revalidation(Tick at) noexcept {
     // must not shrink the window of evidence that is considered suspect.
     if (!revalidation_required_ || at < revalidation_tick_) {
         revalidation_tick_ = at;
+    }
+    if (at > recovery_point_) {
+        recovery_point_ = at;
     }
     revalidation_required_ = true;
 }

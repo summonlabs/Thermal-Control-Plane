@@ -56,12 +56,13 @@ ThermalMode reference_mode(const std::array<std::int32_t, kLimitKindCount>& thre
 
 /// Independent reference: ordered when every defined adjacent pair rises.
 bool reference_ordered(const std::array<Threshold, kLimitKindCount>& thresholds) {
-    for (std::size_t i = 1; i < kLimitKindCount; ++i) {
-        if (!thresholds[i - 1].defined || !thresholds[i].defined) {
-            continue;
-        }
-        if (thresholds[i].milli_celsius < thresholds[i - 1].milli_celsius) {
-            return false;
+    // Every defined pair, whatever is absent in between.
+    for (std::size_t lower = 0; lower < kLimitKindCount; ++lower) {
+        for (std::size_t upper = lower + 1; upper < kLimitKindCount; ++upper) {
+            if (thresholds[lower].defined && thresholds[upper].defined &&
+                thresholds[upper].milli_celsius < thresholds[lower].milli_celsius) {
+                return false;
+            }
         }
     }
     return true;

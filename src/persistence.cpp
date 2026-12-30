@@ -798,6 +798,9 @@ Result<ThermalSnapshot> decode_snapshot(std::span<const std::byte> payload) {
             !known_coordination_kind(static_cast<std::uint8_t>(coordination_kind))) {
             return Error{ErrorCode::STORE_CORRUPT, "replay entry holds an unknown enum value"};
         }
+        if ((!record.outcome.envelope.ceiling.defined && record.outcome.envelope.ceiling.milli_celsius != 0)) {
+            return Error{ErrorCode::STORE_RESERVED_FIELD, "undefined envelope ceiling carries a temperature"};
+        }
         if (record.outcome.detail.size() > kMaxAuditDetailBytes) {
             return Error{ErrorCode::STORE_CORRUPT, "replay entry detail exceeds the retained length"};
         }
@@ -833,6 +836,7 @@ Status FileStorageBackend::open() {
     if (requested_path_.find('\0') != std::string::npos) {
         return Status::failure(ErrorCode::STORE_PATH_INVALID, "store path contains a NUL byte");
     }
+#if defined(_WIN32)
     // On Windows only the drive letter may carry a colon; anything after it is
     // an alternate data stream and would resolve to a different file than the
     // one the lock is taken on.
@@ -841,6 +845,7 @@ Status FileStorageBackend::open() {
         return Status::failure(ErrorCode::STORE_PATH_INVALID,
                                "store path contains an alternate data stream separator");
     }
+#endif
 
     std::error_code ec;
     const std::filesystem::path requested(requested_path_);
@@ -873,13 +878,6 @@ Status FileStorageBackend::open() {
         return Status::failure(ErrorCode::STORE_PATH_INVALID, "store path has no file name component");
     }
 
-    // Remove any staged slot file left behind by an interrupted write. Staged
-    // bytes are never authoritative.
-    for (std::size_t slot = 0; slot < kSlots; ++slot) {
-        std::error_code remove_ec;
-        std::filesystem::remove(std::filesystem::path(slot_path(slot).string() + ".tmp"), remove_ec);
-    }
-
 #if defined(_WIN32)
     const std::wstring lock_path = (canonical.wstring() + L".lock");
     HANDLE handle = ::CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS,
@@ -905,6 +903,13 @@ Status FileStorageBackend::open() {
     }
     lock_handle_ = reinterpret_cast<void*>(static_cast<std::intptr_t>(fd));
 #endif
+    // Only behind the lock: before it, they are the unfinished commit of whoever holds it.
+    // Remove any staged slot file left behind by an interrupted write. Staged
+    // bytes are never authoritative.
+    for (std::size_t slot = 0; slot < kSlots; ++slot) {
+        std::error_code remove_ec;
+        std::filesystem::remove(std::filesystem::path(slot_path(slot).string() + ".tmp"), remove_ec);
+    }
     open_ = true;
     return Status::success();
 }
@@ -935,8 +940,12 @@ Result<std::vector<std::byte>> FileStorageBackend::read_slot(std::size_t slot) c
     }
     const std::filesystem::path path = slot_path(slot);
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec)) {
+    const std::filesystem::file_status status = std::filesystem::status(path, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
         return std::vector<std::byte>{};
+    }
+    if (!std::filesystem::exists(status)) {
+        return Error{ErrorCode::STORE_IO, "cannot inspect the store slot: " + ec.message()};
     }
     const auto size = std::filesystem::file_size(path, ec);
     if (ec) {
@@ -944,6 +953,10 @@ Result<std::vector<std::byte>> FileStorageBackend::read_slot(std::size_t slot) c
     }
     if (size > kMaxSlotBytes) {
         return Error{ErrorCode::STORE_CORRUPT, "store slot is larger than the format allows"};
+    }
+    if (size == 0) {
+        // Not the same as no slot: something was here and is lost.
+        return Error{ErrorCode::STORE_TRUNCATED, "store slot is empty"};
     }
     std::ifstream stream(path, std::ios::binary);
     if (!stream) {
@@ -1037,6 +1050,16 @@ Status FileStorageBackend::write_slot(std::size_t slot, std::span<const std::byt
 #else
     if (std::rename(staged.string().c_str(), path.string().c_str()) != 0) {
         return Status::failure(ErrorCode::STORE_IO, "cannot publish the store slot");
+    }
+    // The new name is durable with its directory.
+    const int directory = ::open(slot_directory_.string().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (directory < 0) {
+        return Status::failure(ErrorCode::STORE_IO, "cannot open the store directory");
+    }
+    const int synced = ::fsync(directory);
+    ::close(directory);
+    if (synced != 0) {
+        return Status::failure(ErrorCode::STORE_IO, "cannot commit the store directory to stable storage");
     }
 #endif
     return Status::success();
@@ -1151,11 +1174,22 @@ Result<LoadOutcome> DurableStore::load() {
     std::vector<Candidate> candidates;
     std::optional<Error> first_failure;
     bool saw_content = false;
-
+    // Newest record that is intact but holds no generation this build accepts.
+    CommitSequence newest_unusable{};
+    std::optional<Error> unusable_failure;
     for (std::size_t slot = 0; slot < backend_->slot_count(); ++slot) {
         const auto raw = backend_->read_slot(slot);
         if (!raw.has_value()) {
-            return raw.error();
+            // A slot that is damaged as a file is like one that fails its integrity check.
+            const ErrorCode code = raw.error().code;
+            if (code != ErrorCode::STORE_TRUNCATED && code != ErrorCode::STORE_CORRUPT) {
+                return raw.error();
+            }
+            saw_content = true;
+            if (!first_failure.has_value()) {
+                first_failure = raw.error();
+            }
+            continue;
         }
         if (raw.value().empty()) {
             continue;
@@ -1163,6 +1197,10 @@ Result<LoadOutcome> DurableStore::load() {
         saw_content = true;
         const auto record = decode_record(raw.value());
         if (!record.has_value()) {
+            if (record.error().code == ErrorCode::STORE_UNSUPPORTED_VERSION) {
+                // Intact and written by another version. The next commit would replace it.
+                return record.error();
+            }
             if (!first_failure.has_value()) {
                 first_failure = record.error();
             }
@@ -1173,6 +1211,10 @@ Result<LoadOutcome> DurableStore::load() {
         if (!snapshot.has_value()) {
             if (!first_failure.has_value()) {
                 first_failure = snapshot.error();
+            }
+            if (record.value().commit_sequence > newest_unusable) {
+                newest_unusable = record.value().commit_sequence;
+                unusable_failure = snapshot.error();
             }
             continue;
         }
@@ -1209,6 +1251,10 @@ Result<LoadOutcome> DurableStore::load() {
         }
         return a.slot < b.slot;
     });
+    if (unusable_failure.has_value() && newest_unusable >= candidates.front().record.commit_sequence) {
+        // Not a torn write: falling back would silently undo what was acknowledged.
+        return *unusable_failure;
+    }
     if (candidates.size() > 1 && candidates[0].record.commit_sequence == candidates[1].record.commit_sequence &&
         candidates[0].record.payload != candidates[1].record.payload) {
         return Error{ErrorCode::STORE_CORRUPT,
@@ -1248,6 +1294,12 @@ Result<CommitSequence> DurableStore::commit(ThermalSnapshot snapshot) {
     }
     if (payload.value().size() > kMaxStorePayloadBytes) {
         return Error{ErrorCode::ENCODING_TOO_LARGE, "snapshot payload exceeds the configured bound"};
+    }
+    // Checked before it replaces anything: a generation the next open refuses must not be written.
+    const auto accepted =
+        decode_snapshot(std::span<const std::byte>(payload.value().data(), payload.value().size()));
+    if (!accepted.has_value()) {
+        return accepted.error();
     }
 
     std::vector<std::byte> record(kHeaderBytes + payload.value().size());

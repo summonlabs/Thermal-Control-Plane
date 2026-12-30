@@ -34,7 +34,7 @@ int main(int argc, char** argv) {
                     std::string(to_string(runtime->mode())).c_str(),
                     static_cast<unsigned long long>(runtime->policy_generation().value));
         if (session == 0) {
-            if (!runtime->install_policy(ThermalPolicy::baseline(PolicyId{1}, PolicyGeneration{1}),
+            if (!runtime->install_policy(ThermalPolicy::baseline(PolicyId{1}, runtime->policy_generation().next()),
                                          runtime->policy_generation())
                      .ok()) {
                 return 1;

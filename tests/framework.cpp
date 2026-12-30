@@ -74,7 +74,9 @@ int run_all(int argc, char** argv) {
     std::size_t executed = 0;
     std::size_t failed = 0;
     for (const TestCase& test : cases) {
-        if (only_case != nullptr && test.id != only_case) {
+        // The identifier, or the name behind its suite.
+        const std::size_t separator = test.id.find("::");
+        if (only_case != nullptr && test.id != only_case && test.id.substr(separator + 2) != only_case) {
             continue;
         }
         if (filter != nullptr && test.id.rfind(filter, 0) != 0) {

@@ -4,8 +4,10 @@
 
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "thermal_control_plane/runtime.hpp"
@@ -64,7 +66,14 @@ Report measure(Operation&& operation) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string store_root = argc > 1 ? argv[1] : std::string(".");
+    // The store takes an absolute path. A store of its own for every run: the keys of an earlier run
+    // would be answered from its replay ledger.
+    const std::filesystem::path store_root = std::filesystem::absolute(argc > 1 ? argv[1] : ".");
+    const std::string store_path =
+        (store_root / ("tcplane-bench-" +
+                       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".state"))
+            .string();
+    std::uint64_t incomplete = 0;
     std::printf("Thermal Control Plane completed-operation benchmark\n");
     std::printf("workload: SYNTHETIC four-zone facility model driven through the public API\n");
     std::printf("timing:   REAL host steady_clock, %u warm-up then %u measured completed operations\n",
@@ -138,8 +147,10 @@ int main(int argc, char** argv) {
             attempt.binding = runtime->binding().value();
             attempt.requested_derate = BasisPoints::from_value_unchecked(3000);
             const auto outcome = runtime->authorize(attempt);
-            if (outcome.has_value()) {
+            if (outcome.has_value() && outcome.value().verdict == AuthorityVerdict::Granted) {
                 checksum += outcome.value().granted_derate.value();
+            } else {
+                ++incomplete;
             }
         });
         print("authority decision (volatile runtime)", "ns/op", report, kMeasureIterations);
@@ -153,7 +164,7 @@ int main(int argc, char** argv) {
         auto clock = std::make_unique<ManualClock>(Tick{1000});
         ManualClock* ticks = clock.get();
         RuntimeOptions options;
-        options.store_path = store_root + "/tcplane-bench.state";
+        options.store_path = store_path;
         auto created = ThermalRuntime::create(options, std::move(clock));
         if (!created.has_value()) {
             std::printf("durable runtime creation failed: %s\n", created.error().render().c_str());
@@ -181,8 +192,10 @@ int main(int argc, char** argv) {
             attempt.binding = runtime->binding().value();
             attempt.requested_derate = BasisPoints::from_value_unchecked(3000);
             const auto outcome = runtime->authorize(attempt);
-            if (outcome.has_value()) {
+            if (outcome.has_value() && outcome.value().verdict == AuthorityVerdict::Granted) {
                 checksum += outcome.value().granted_derate.value();
+            } else {
+                ++incomplete;
             }
         });
         print("authority decision (durable commit + read-back)", "ns/op", report, kMeasureIterations);
@@ -192,6 +205,14 @@ int main(int argc, char** argv) {
         static_cast<void>(runtime->close());
     }
 
+    for (const char* const suffix : {".0.tcpslot", ".1.tcpslot", ".lock"}) {
+        std::error_code ignored;
+        std::filesystem::remove(std::filesystem::path(store_path + suffix), ignored);
+    }
+    if (incomplete != 0) {
+        std::printf("%llu operations were not completed\n", static_cast<unsigned long long>(incomplete));
+        return 1;
+    }
     std::printf("\nSYNTHETIC facility model, REAL process and filesystem behaviour on the benchmark host.\n");
     return 0;
 }

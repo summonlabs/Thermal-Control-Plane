@@ -9,7 +9,20 @@ namespace thermal_control_plane {
 InterlockRegistry::InterlockRegistry(std::size_t max_entries)
     : max_entries_(max_entries < 1 ? 1 : max_entries) {}
 
+namespace {
+
+/// A class or state outside of the enumeration would be recorded and have no authority at all.
+bool is_known(const Interlock& interlock) {
+    return interlock.klass >= InterlockClass::Safety && interlock.klass <= InterlockClass::Maintenance &&
+           (interlock.state == InterlockState::Asserted || interlock.state == InterlockState::Cleared);
+}
+
+}  // namespace
+
 Status InterlockRegistry::apply(const Interlock& interlock) {
+    if (!is_known(interlock)) {
+        return Status::failure(ErrorCode::INVALID_ARGUMENT, "interlock has an unknown class or state");
+    }
     if (interlock.id.is_zero()) {
         return Status::failure(ErrorCode::INVALID_ARGUMENT, "interlock has no identity");
     }
@@ -80,6 +93,9 @@ Status InterlockRegistry::replace_all(const std::vector<Interlock>& entries) {
     }
     std::map<InterlockId, Interlock> replacement;
     for (const Interlock& interlock : entries) {
+        if (!is_known(interlock)) {
+            return Status::failure(ErrorCode::INVALID_ARGUMENT, "interlock has an unknown class or state");
+        }
         if (interlock.id.is_zero()) {
             return Status::failure(ErrorCode::INVALID_ARGUMENT, "interlock has no identity");
         }

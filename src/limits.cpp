@@ -63,16 +63,20 @@ Status validate(const ThermalLimitSet& limits) {
             return Status::failure(ErrorCode::OUT_OF_RANGE, "threshold outside representable temperature range");
         }
     }
-    for (std::size_t i = 1; i < kLimitKindCount; ++i) {
-        const Threshold& lower = limits.thresholds[i - 1];
-        const Threshold& upper = limits.thresholds[i];
-        if (!lower.defined || !upper.defined) {
+    // Every defined pair, also across thresholds that are absent in between.
+    const Threshold* lower = nullptr;
+    for (const Threshold& threshold : limits.thresholds) {
+        if (!threshold.defined) {
             continue;
         }
-        if (upper.milli_celsius < lower.milli_celsius) {
+        if (lower != nullptr && threshold.milli_celsius < lower->milli_celsius) {
             return Status::failure(ErrorCode::LIMIT_ORDER_INVALID,
                                    "limit thresholds are not ordered by severity");
         }
+        lower = &threshold;
+    }
+    if (limits.max_derate > BasisPoints::full()) {
+        return Status::failure(ErrorCode::OUT_OF_RANGE, "derating ceiling exceeds 10000 basis points");
     }
     return Status::success();
 }
@@ -87,10 +91,16 @@ Status LimitRegistry::put(const ThermalLimitSet& limits) {
     }
     const auto existing = limits_.find(limits.scope);
     if (existing == limits_.end()) {
+        const auto withdrawn = withdrawn_.find(limits.scope);
+        if (withdrawn != withdrawn_.end() && limits.generation <= withdrawn->second) {
+            return Status::failure(ErrorCode::STALE_OBJECT_GENERATION,
+                                   "limit generation is not newer than the withdrawal of these limits");
+        }
         if (limits_.size() >= max_entries_) {
             return Status::failure(ErrorCode::RESOURCE_EXHAUSTED, "limit registry bound exceeded");
         }
         limits_.emplace(limits.scope, limits);
+        withdrawn_.erase(limits.scope);
         return Status::success();
     }
     if (limits.generation < existing->second.generation) {
@@ -120,6 +130,17 @@ Status LimitRegistry::remove(ScopeRef scope, LimitGeneration generation) {
                                "removal must advance the limit generation");
     }
     limits_.erase(existing);
+    // A late publication must not bring back what was withdrawn.
+    withdrawn_[scope] = generation;
+    if (withdrawn_.size() > max_entries_) {
+        auto oldest = withdrawn_.begin();
+        for (auto it = withdrawn_.begin(); it != withdrawn_.end(); ++it) {
+            if (it->second < oldest->second) {
+                oldest = it;
+            }
+        }
+        withdrawn_.erase(oldest);
+    }
     return Status::success();
 }
 

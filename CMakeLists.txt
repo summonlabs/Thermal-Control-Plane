@@ -86,8 +86,16 @@ set(TCPLANE_SOURCES
     src/synthetic.cpp
 )
 
+if(BUILD_SHARED_LIBS AND WIN32)
+    # Windows looks for the library beside the program.
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/bin")
+endif()
 add_library(ThermalControlPlane ${TCPLANE_SOURCES})
 add_library(ThermalControlPlane::ThermalControlPlane ALIAS ThermalControlPlane)
+if(BUILD_SHARED_LIBS AND WIN32)
+    # The headers mark nothing for export; without this there is no import library.
+    set_target_properties(ThermalControlPlane PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+endif()
 
 target_include_directories(ThermalControlPlane
     PUBLIC
@@ -100,6 +108,10 @@ target_include_directories(ThermalControlPlane
 # The warning interface is a build-time-only dependency: it is deliberately
 # excluded from the exported target so consumers never inherit /W4 or /WX.
 target_link_libraries(ThermalControlPlane PRIVATE $<BUILD_INTERFACE:tcplane_warnings>)
+
+# std::shared_mutex needs the thread library with some toolchains.
+find_package(Threads REQUIRED)
+target_link_libraries(ThermalControlPlane PUBLIC Threads::Threads)
 
 target_compile_definitions(ThermalControlPlane
     PUBLIC
@@ -158,6 +170,7 @@ endif()
 if(TCPLANE_BUILD_TESTS)
     enable_testing()
     add_subdirectory(tests)
+    add_subdirectory(tests/contract)
 endif()
 
 # ---------------------------------------------------------------------------
